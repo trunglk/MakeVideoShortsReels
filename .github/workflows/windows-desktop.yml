@@ -33,7 +33,9 @@ jobs:
         id: runtime-cache
         with:
           path: desktop/.cache/windows
-          key: windows-x64-v1-${{ hashFiles('desktop/windows-lock.json', 'desktop/runtime-lock.json', 'desktop/media-build.py', 'desktop/media-windows.sh', 'desktop/requirements-macos.lock') }}
+          key: windows-x64-v2-${{ hashFiles('desktop/windows-lock.json', 'desktop/runtime-lock.json', 'desktop/media-build.py', 'desktop/media-windows.sh', 'desktop/requirements-macos.lock', 'desktop/requirements-windows-x64.hashes.lock', 'desktop/wheel_lock.py') }}
+      - name: Offline wheel hash and cache contracts
+        run: python -m unittest discover -s desktop -p test_wheel_lock.py -v
       - name: Install build and test dependencies
         run: python -m pip install -r desktop/requirements-macos.lock -r requirements-dev.txt
       - name: Offline Authenticode policy contracts (no real key)
@@ -60,13 +62,13 @@ jobs:
         run: |
           set -o pipefail
           bash desktop/media-windows.sh 2>&1 | tee desktop/.cache/windows/media-build.log
+      - name: Assemble isolated Windows runtime
+        run: python desktop/build-windows.py --channel preview --web-dir desktop/web
       - uses: actions/cache/save@3edfce9056124e459a23f683a21433670d47daca
         if: steps.runtime-cache.outputs.cache-hit != 'true'
         with:
           path: desktop/.cache/windows
-          key: windows-x64-v1-${{ hashFiles('desktop/windows-lock.json', 'desktop/runtime-lock.json', 'desktop/media-build.py', 'desktop/media-windows.sh', 'desktop/requirements-macos.lock') }}
-      - name: Assemble isolated Windows runtime
-        run: python desktop/build-windows.py --channel preview --web-dir desktop/web
+          key: windows-x64-v2-${{ hashFiles('desktop/windows-lock.json', 'desktop/runtime-lock.json', 'desktop/media-build.py', 'desktop/media-windows.sh', 'desktop/requirements-macos.lock', 'desktop/requirements-windows-x64.hashes.lock', 'desktop/wheel_lock.py') }}
       - name: Create NSIS installer
         working-directory: desktop
         run: |

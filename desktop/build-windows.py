@@ -96,11 +96,7 @@ def build(web, channel='preview'):
     if pe_arch(python) != 0x8664:
         raise ValueError('Bundled Python must target Windows x64.')
     env = {**os.environ, 'PYTHONDONTWRITEBYTECODE':'1', 'PYTHONUTF8':'1', 'PYTHONNOUSERSITE':'1', 'PIP_DISABLE_PIP_VERSION_CHECK':'1'}
-    wheels = CACHE / 'wheels'
-    wheels.mkdir(exist_ok=True)
-    run(python, '-m', 'pip', 'download', '--only-binary=:all:', '--dest', wheels, '-r', DESKTOP / 'requirements-macos.lock', env=env)
-    run(python, '-m', 'pip', 'install', '--no-index', '--find-links', wheels, '-r', DESKTOP / 'requirements-macos.lock', env=env)
-    run(python, '-m', 'pip', 'check', env=env)
+    wheel_evidence = shared.wheel_lock.install(python, CACHE, 'windows-x64', run, env)
     for folder in (runtime / 'python').rglob('__pycache__'):
         shutil.rmtree(folder)
     fonts = runtime / 'fonts'
@@ -124,7 +120,7 @@ def build(web, channel='preview'):
                 'source_commit':source_commit,
                 'runtime_assets':[LOCK['electron'],LOCK['python'],*LOCK['fonts']],
                 'media_sources':[{'name':n,'url':u,'sha256':s} for n,u,s in MEDIA_SOURCES],
-                'wheels':{p.name:shared.digest(p) for p in sorted(wheels.glob('*.whl'))}}
+                **wheel_evidence}
     (runtime / 'BUILD-MANIFEST.json').write_text(json.dumps(manifest,indent=2),encoding='utf-8')
     print('Build complete; package the installer, then run smoke-windows.py.', flush=True)
 

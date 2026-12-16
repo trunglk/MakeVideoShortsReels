@@ -32,6 +32,9 @@ RECEIPT = CACHE / 'notarization-receipt.json'
 spec = importlib.util.spec_from_file_location('media_build', DESKTOP / 'media-build.py')
 media = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(media)
+wheel_spec = importlib.util.spec_from_file_location('wheel_lock', DESKTOP / 'wheel_lock.py')
+wheel_lock = importlib.util.module_from_spec(wheel_spec)
+wheel_spec.loader.exec_module(wheel_lock)
 
 
 def configure_target(arch):
@@ -139,20 +142,13 @@ def portable_python(target):
     with tarfile.open(archive) as tar:
         tar.extractall(target.parent, filter='data')
     python = target / 'bin/python3'
-    wheels = CACHE / 'wheels'
-    wheels.mkdir(exist_ok=True)
-    machine = 'x86_64' if LOCK['arch'] == 'x64' else 'arm64'
-    wheel_platform = f'macosx_{LOCK["minimum_macos"].replace(".", "_")}_{machine}'
-    run(python, '-m', 'pip', 'download', '--no-deps', '--only-binary=:all:', '--dest', wheels,
-        '--platform', wheel_platform,
-        '-r', DESKTOP / 'requirements-macos.lock', env={**os.environ, 'PIP_DISABLE_PIP_VERSION_CHECK': '1'})
-    run(python, '-m', 'pip', 'install', '--no-index', '--find-links', wheels,
-        '-r', DESKTOP / 'requirements-macos.lock', env={**os.environ, 'PYTHONDONTWRITEBYTECODE': '1'})
-    run(python, '-m', 'pip', 'check')
+    evidence = wheel_lock.install(
+        python, CACHE, f'macos-{LOCK["arch"]}', run,
+        {**os.environ, 'PYTHONDONTWRITEBYTECODE': '1', 'PYTHONNOUSERSITE': '1'})
     # Preserve installed metadata/licenses, remove only reproducible bytecode.
     for folder in target.rglob('__pycache__'):
         shutil.rmtree(folder)
-    return python
+    return python, evidence
 
 
 def rename_app(app):
@@ -338,7 +334,7 @@ def build(args):
         shutil.copytree(ROOT / 'extension', runtime / 'extension', ignore=shutil.ignore_patterns('*.pem', '*.crx', '__pycache__', '_metadata', '.DS_Store'))
         shutil.copy2(DESKTOP / 'HUONG-DAN-MACOS.html', runtime / 'HUONG-DAN-MACOS.html')
     shutil.copytree(ffmpeg, runtime / 'media')
-    python = portable_python(runtime / 'python')
+    python, wheel_evidence = portable_python(runtime / 'python')
     font_dir = runtime / 'fonts'
     font_dir.mkdir(exist_ok=True)
     font_artifacts = LOCK['fonts']
@@ -372,7 +368,7 @@ def build(args):
     manifest = {'application': 'FrameWeaver', 'version': LOCK['version'], 'arch': LOCK['arch'], 'minimum_macos': minimum,
                 'runtime_assets': [LOCK['electron'], LOCK['python'], *LOCK['fonts']],
                 'media_sources': [{'name': n, 'url': u, 'sha256': s} for n, u, s in media.SOURCES],
-                'wheels': {p.name: digest(p) for p in sorted((CACHE / 'wheels').glob('*.whl'))},
+                **wheel_evidence,
                 'signed': bool(args.identity), 'notarized': False}
     if snapshot:
         manifest['source_snapshot'] = snapshot
