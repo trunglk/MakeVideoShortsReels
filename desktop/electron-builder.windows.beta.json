@@ -1,0 +1,32 @@
+{
+  "appId": "com.frameweaver.desktop",
+  "productName": "FrameWeaver",
+  "electronVersion": "44.8.0",
+  "directories": {
+    "output": "../release/windows-x64-beta"
+  },
+  "artifactName": "FrameWeaver-${version}-Windows-x64-beta-Setup.exe",
+  "win": {
+    "target": [
+      "nsis"
+    ],
+    "icon": "build-windows-beta/icon.ico",
+    "forceCodeSigning": true,
+    "signAndEditExecutable": true,
+    "signtoolOptions": {
+      "sign": "./sign-windows-beta.cjs",
+      "signingHashAlgorithms": [
+        "sha256"
+      ]
+    }
+  },
+  "nsis": {
+    "oneClick": false,
+    "perMachine": false,
+    "allowElevation": false,
+    "allowToChangeInstallationDirectory": true,
+    "runAfterFinish": false,
+    "createDesktopShortcut": true,
+    "deleteAppDataOnUninstall": false
+  }
+}

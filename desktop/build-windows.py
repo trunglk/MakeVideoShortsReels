@@ -13,8 +13,12 @@ import subprocess
 import tarfile
 import zipfile
 
+
 DESKTOP = Path(__file__).resolve().parent
 ROOT = DESKTOP.parent
+signing_spec = importlib.util.spec_from_file_location('windows_signing', DESKTOP / 'windows_signing.py')
+signing = importlib.util.module_from_spec(signing_spec)
+signing_spec.loader.exec_module(signing)
 CACHE = DESKTOP / '.cache/windows'
 BUILD = DESKTOP / 'build-windows'
 RELEASE = ROOT / 'release/windows-x64'
@@ -52,7 +56,9 @@ def pe_arch(path):
         return int.from_bytes(stream.read(2), 'little')
 
 
-def build(web):
+def build(web, channel='preview'):
+    BUILD, _ = signing.channel_paths(channel)
+    source_commit = signing.checkout_commit(channel)
     if os.name != 'nt':
         raise RuntimeError('Build/test this package on Windows x64; --prepare works on macOS too.')
     if not (web / 'index.html').is_file():
@@ -114,29 +120,44 @@ def build(web):
     draw.text((128,125),'FW',font=font,anchor='mm',fill='white')
     icon.save(BUILD / 'icon.ico',sizes=[(16,16),(32,32),(48,48),(128,128),(256,256)])
     manifest = {'application':'FrameWeaver','version':LOCK['version'],'platform':'win32','arch':'x64',
-                'signed':False,'source_commit':os.environ.get('GITHUB_SHA'),
+                'channel':channel,'signed':False if channel=='preview' else None,'signing_stage':'prepackaging',
+                'source_commit':source_commit,
                 'runtime_assets':[LOCK['electron'],LOCK['python'],*LOCK['fonts']],
                 'media_sources':[{'name':n,'url':u,'sha256':s} for n,u,s in MEDIA_SOURCES],
                 'wheels':{p.name:shared.digest(p) for p in sorted(wheels.glob('*.whl'))}}
     (runtime / 'BUILD-MANIFEST.json').write_text(json.dumps(manifest,indent=2),encoding='utf-8')
-    print('Build complete; run smoke-windows.py before packaging the installer.', flush=True)
+    print('Build complete; package the installer, then run smoke-windows.py.', flush=True)
 
 
-def finalize():
+def finalize(channel='preview'):
+    BUILD, RELEASE = signing.channel_paths(channel)
     app = BUILD / 'FrameWeaver'
-    manifest = json.loads((app / 'resources/runtime/BUILD-MANIFEST.json').read_text())
-    installers = list(RELEASE.glob('*-Windows-x64-Setup.exe'))
-    if len(installers) != 1 or not (RELEASE / 'VERIFICATION-WINDOWS.json').is_file():
-        raise RuntimeError('Installer and successful Windows smoke report required.')
-    # The public preview is explicitly unsigned; never label it signed accidentally.
-    signature = subprocess.run([shutil.which('pwsh') or 'powershell', '-NoProfile', '-NonInteractive', '-Command',
-        "$ErrorActionPreference='Stop'; (Get-AuthenticodeSignature -LiteralPath $env:FRAMEWEAVER_INSTALLER_PATH).Status.ToString()"],
-        env={**os.environ, 'FRAMEWEAVER_INSTALLER_PATH':str(installers[0])}, capture_output=True,text=True,encoding='utf-8')
-    if signature.returncode:
-        raise RuntimeError('Authenticode verification failed: ' + signature.stderr.strip())
-    if signature.stdout.strip() != 'NotSigned':
-        raise RuntimeError('Unexpected signing state; inspect before publishing.')
-    manifest['authenticode_status'] = signature.stdout.strip()
+    suffix = '' if channel == 'preview' else '-beta'
+    output = RELEASE / f'FrameWeaver-{LOCK["version"]}-Windows-x64{suffix}-manifest.json'
+    sums = RELEASE / 'SHA256SUMS-WINDOWS.txt'
+    # A failed re-finalization must not leave a previous release marker behind.
+    for previous in [*RELEASE.glob('*-manifest.json'), sums]:
+        previous.unlink(missing_ok=True)
+    manifest = json.loads((app / 'resources/runtime/BUILD-MANIFEST.json').read_text(encoding='utf-8'))
+    if manifest.get('channel') != channel or manifest.get('signing_stage') != 'prepackaging':
+        raise RuntimeError('Staged runtime channel does not match finalization channel.')
+    if channel == 'beta' and not manifest.get('source_commit'):
+        raise RuntimeError('Beta requires source commit provenance.')
+    installer = signing.installer_path(RELEASE, channel)
+    report_path = RELEASE / 'VERIFICATION-WINDOWS.json'
+    report_hash = signing.sha256(report_path)
+    report = json.loads(report_path.read_text(encoding='utf-8'))
+    evidence = signing.verify(installer, channel)
+    signing.validate_smoke(report, evidence, channel, manifest.get('source_commit'))
+    if channel == 'beta':
+        staged_app = signing.verify(app / 'FrameWeaver.exe', channel)
+        if staged_app != report['installed_app_authenticode']:
+            raise RuntimeError('Installed application does not match signed staged application.')
+    manifest.update(signed=channel == 'beta', signing_stage='verified',
+                    authenticode_status=evidence['status'], authenticode=evidence)
+    if channel == 'beta':
+        manifest['installed_app_authenticode'] = report['installed_app_authenticode']
+        manifest['uninstaller_authenticode'] = report['uninstaller_authenticode']
     sources = RELEASE / f'FrameWeaver-{LOCK["version"]}-Windows-x64-media-sources.zip'
     with zipfile.ZipFile(sources,'w',compression=zipfile.ZIP_DEFLATED) as archive:
         for name,url,sha in MEDIA_SOURCES:
@@ -154,19 +175,25 @@ def finalize():
             'Output: desktop/.cache/windows/media/bin/ffmpeg.exe and ffprobe.exe.\n')
         archive.writestr('media-sources/SHA256SUMS', ''.join(f'{s}  {n}\n' for n,u,s in MEDIA_SOURCES))
     shutil.copy2(DESKTOP / 'README-WINDOWS.md', RELEASE / 'README-WINDOWS.md')
-    files=[installers[0],sources,RELEASE/'VERIFICATION-WINDOWS.json',RELEASE/'README-WINDOWS.md']
+    files=[installer,sources,report_path,RELEASE/'README-WINDOWS.md']
     manifest['files']={p.name:{'sha256':shared.digest(p),'bytes':p.stat().st_size} for p in files}
-    output=RELEASE/f'FrameWeaver-{LOCK["version"]}-Windows-x64-manifest.json'
+    if manifest['files'][report_path.name]['sha256'] != report_hash:
+        raise RuntimeError('Smoke report changed during finalization.')
+    if manifest['files'][installer.name]['sha256'] != evidence['sha256']:
+        raise RuntimeError('Installer changed after signing verification.')
+    # Reuse the exact digests recorded in the final manifest, not a pre-sign hash.
     output.write_text(json.dumps(manifest,indent=2),encoding='utf-8')
-    (RELEASE/'SHA256SUMS-WINDOWS.txt').write_text(''.join(f'{shared.digest(p)}  {p.name}\n' for p in [*files,output]),encoding='utf-8')
+    sums.write_text(''.join(f'{entry["sha256"]}  {name}\n' for name,entry in manifest['files'].items())
+                    + f'{signing.sha256(output)}  {output.name}\n',encoding='utf-8')
 
 
 if __name__ == '__main__':
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--prepare',action='store_true')
     parser.add_argument('--finalize',action='store_true')
+    parser.add_argument('--channel', choices=signing.CHANNELS, default='preview')
     parser.add_argument('--web-dir',type=Path,default=DESKTOP/'web')
     args=parser.parse_args()
     if args.prepare: prepare()
-    elif args.finalize: finalize()
-    else: build(args.web_dir.resolve())
+    elif args.finalize: finalize(args.channel)
+    else: build(args.web_dir.resolve(), args.channel)

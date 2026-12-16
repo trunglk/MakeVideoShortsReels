@@ -3,7 +3,7 @@
 No UI credentials, generation requests, paid media, or heavy inference models.
 The CI runner's Chrome is used only by a private empty Muse browser profile.
 """
-import hashlib
+import argparse
 import json
 import os
 from pathlib import Path
@@ -15,6 +15,8 @@ import time
 
 import httpx
 import psutil
+
+from windows_signing import CHANNELS, channel_paths, installer_path, verify
 
 ROOT = Path(__file__).resolve().parents[1]
 RELEASE = ROOT / 'release/windows-x64'
@@ -95,10 +97,21 @@ def crash_and_reap(process):
             except psutil.NoSuchProcess: pass
 
 
-def main():
+def main(channel='preview'):
+    global RELEASE
+    build, RELEASE = channel_paths(channel)
     if os.name!='nt': raise RuntimeError('Run this smoke test on Windows x64.')
     assert not any(open_port(p) for p in PORTS),'Test ports already occupied'
-    installer=next(RELEASE.glob('*-Windows-x64-Setup.exe'))
+    report_path = RELEASE / 'VERIFICATION-WINDOWS.json'
+    for stale in [report_path, RELEASE/'SHA256SUMS-WINDOWS.txt', *RELEASE.glob('*-manifest.json')]:
+        stale.unlink(missing_ok=True)
+    installer = installer_path(RELEASE, channel)
+    manifest = json.loads((build / 'FrameWeaver/resources/runtime/BUILD-MANIFEST.json').read_text(encoding='utf-8'))
+    if manifest.get('channel') != channel:
+        raise RuntimeError('Staged runtime channel does not match smoke channel.')
+    installer_authenticode = verify(installer, channel)
+    installed_signatures = {}
+
     with tempfile.TemporaryDirectory(prefix='FrameWeaver thử ') as work:
         work=Path(work)
         installed=work/'Ứng dụng có dấu';data=work/'Dữ liệu có dấu'
@@ -106,6 +119,15 @@ def main():
         subprocess.run(f'"{installer}" /S /D={installed}',check=True,timeout=180)
         executable=installed/'FrameWeaver.exe';assert executable.is_file()
         runtime=installed/'resources/runtime'
+        if channel == 'beta':
+            installed_signatures['installed_app_authenticode'] = verify(executable, channel)
+            if installed_signatures['installed_app_authenticode'] != verify(build/'FrameWeaver/FrameWeaver.exe', channel):
+                raise RuntimeError('Installed application does not match signed staged application.')
+            uninstallers = list(installed.glob('Uninstall*.exe'))
+            if len(uninstallers) != 1:
+                raise RuntimeError('Beta requires exactly one signed uninstaller.')
+            installed_signatures['uninstaller_authenticode'] = verify(uninstallers[0], channel)
+
         env={**os.environ,'PYTHONUTF8':'1','PYTHONDONTWRITEBYTECODE':'1',
              'FRAMEWEAVER_DESKTOP_TEST_DATA':str(data),
              'FRAMEWEAVER_DESKTOP_TEST_PORT':str(PORTS[0]),'FRAMEWEAVER_DESKTOP_TEST_WS_PORT':str(PORTS[1]),
@@ -149,18 +171,25 @@ def main():
             default_data.mkdir(exist_ok=True)
             sentinel=default_data/'windows-smoke-keep.txt';sentinel.write_text('keep',encoding='utf-8')
             uninstaller=next(installed.glob('Uninstall*.exe'))
+            if channel == 'beta' and verify(uninstaller, channel) != installed_signatures['uninstaller_authenticode']:
+                raise RuntimeError('Uninstaller changed since signature verification.')
             subprocess.run([str(uninstaller),'/S'],check=True,timeout=120)
             deadline=time.monotonic()+30
             while executable.exists() and time.monotonic()<deadline: time.sleep(.3)
             assert not executable.exists(),'Silent uninstall did not remove the application'
             assert sentinel.read_text(encoding='utf-8')=='keep'
             sentinel.unlink()
-            report.update(platform='Windows',arch='x64',runner='GitHub Actions windows-2022',signed=False,
-                installer_sha256=hashlib.file_digest(installer.open('rb'),'sha256').hexdigest(),
+            if verify(installer, channel) != installer_authenticode:
+                raise RuntimeError('Installer changed during smoke test.')
+            report.update(platform='Windows',arch='x64',
+                runner='GitHub Actions windows-2022' if os.environ.get('GITHUB_ACTIONS')=='true' else 'Windows local runner',
+                channel=channel,signed=channel=='beta',source_commit=manifest.get('source_commit'),
+                installer_sha256=installer_authenticode['sha256'],installer_authenticode=installer_authenticode,
+                **installed_signatures,
                 installed_app_startup=True,unicode_paths=True,app_crash_cleanup=True,
                 muse_fresh_install=True,muse_autostart_without_reinstall=True,muse_paid_generation=False,
                 data_preserved_on_uninstall=True,physical_user_pc_tested=False,heavy_inference_tested=False)
-            (RELEASE/'VERIFICATION-WINDOWS.json').write_text(json.dumps(report,indent=2,ensure_ascii=False),encoding='utf-8')
+            report_path.write_text(json.dumps(report,indent=2,ensure_ascii=False),encoding='utf-8')
             print(json.dumps(report,indent=2,ensure_ascii=False))
         finally:
             if process and process.poll() is None: crash_and_reap(process)
@@ -174,4 +203,7 @@ def main():
             if gateway_log.is_file(): shutil.copy2(gateway_log,RELEASE/'gateway-smoke.log')
 
 
-if __name__=='__main__': main()
+if __name__=='__main__':
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--channel', choices=CHANNELS, default='preview')
+    main(parser.parse_args().channel)

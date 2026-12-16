@@ -67,3 +67,10 @@ dist-ssr/
 __MACOSX/
 .idea/
 .vscode/
+
+# Generated Windows packaging lanes (never commit signed/unsigned binaries)
+/desktop/.cache/windows/
+/desktop/build-windows/
+/desktop/build-windows-beta/
+/release/windows-x64/
+/release/windows-x64-beta/
